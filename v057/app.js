@@ -358,7 +358,15 @@ let pingNonce = "";
 
 function tick() {
 
-    if (!started || !peer || peer.destroyed) return;
+    if (!started || !peer || (cfg.role === "phone" && document.hidden)) return;
+
+    if (peer.destroyed) {
+        resetConnection("Rebuilding PeerJS...");
+        peer = null;
+        started = false;
+        start();
+        return;
+    }
 
     if (peer.disconnected) {
         try { peer.reconnect(); } catch {}
@@ -375,7 +383,7 @@ function tick() {
         }
 
         if (authenticated &&
-            now-lastPong > 15000) {
+            now-lastPong > 20000) {
             resetConnection("Heartbeat lost - retrying");
             return;
         }
@@ -396,8 +404,7 @@ function tick() {
 
     if (cfg.role === "phone" &&
         peer.open &&
-        !connecting &&
-        !blocked) {
+        !connecting) {
 
         status("Connecting to Windows...");
 
@@ -438,7 +445,7 @@ function start() {
         status("Signaling disconnected - retrying");
     });
 
-    setInterval(tick,3000);
+    clearInterval(recoveryTimer); recoveryTimer = setInterval(tick,3000);
 }
 
 async function send(code) {
@@ -566,4 +573,107 @@ el("camera").onclick = async () => {
 
 })().catch(e => status(e.message));
 
-window.addEventListener("online",tick);
+// BACKGROUND_RECOVERY_0571
+
+let recoveryTimer = null;
+let wakeLock = null;
+let wakePending = false;
+let hiddenAt = 0;
+let resumeTimer = null;
+
+async function keepScreenOn() {
+
+    if (!cfg || cfg.role !== "phone" ||
+        !started || document.hidden ||
+        wakeLock || wakePending) return;
+
+    if (!("wakeLock" in navigator)) return;
+
+    wakePending = true;
+
+    try {
+
+        const lock = await navigator.wakeLock.request("screen");
+
+        if (document.hidden) {
+            await lock.release();
+            return;
+        }
+
+        wakeLock = lock;
+
+        lock.addEventListener("release", () => {
+            if (wakeLock === lock) wakeLock = null;
+        });
+
+    } catch {
+        // Wake Lock is optional.
+    } finally {
+        wakePending = false;
+    }
+}
+
+function recoverForeground() {
+
+    if (!cfg || !started || document.hidden) return;
+
+    keepScreenOn();
+
+    clearTimeout(resumeTimer);
+
+    resumeTimer = setTimeout(() => {
+
+        if (document.hidden) return;
+
+        if (conn && (
+            !conn.open ||
+            Date.now() - lastPong > 12000 ||
+            ["failed","closed","disconnected"].includes(
+                conn.peerConnection?.connectionState
+            )
+        )) {
+            resetConnection("Restoring connection...");
+        }
+
+        try {
+            tick();
+        } catch {
+            resetConnection("Retrying connection...");
+        }
+
+    },500);
+}
+
+document.addEventListener("visibilitychange", () => {
+
+    if (!cfg || cfg.role !== "phone" || !started) return;
+
+    if (document.hidden) {
+
+        hiddenAt = Date.now();
+
+        cameraStop();
+        resetConnection("Background - paused");
+
+        if (wakeLock) {
+            wakeLock.release().catch(() => {});
+        }
+
+    } else {
+
+        hiddenAt = 0;
+        recoverForeground();
+    }
+});
+
+window.addEventListener("online",recoverForeground);
+window.addEventListener("pageshow",recoverForeground);
+window.addEventListener("focus",recoverForeground);
+
+const originalConnect = el("connect").onclick;
+
+el("connect").onclick = () => {
+    originalConnect();
+    keepScreenOn();
+};
+
